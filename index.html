@@ -186,7 +186,10 @@ const SetRow = memo(function SetRow({ setData, setIdx, isTimeBased, repPlacehold
   const countRef = useRef(null);
 
   const startCount = useCallback(() => {
-    // Resume AudioContext — handled by touchstart listener globally
+    // Resume AudioContext on user gesture for WakeLock
+    if (window._liftAudioCtx && window._liftAudioCtx.state === "suspended") {
+      window._liftAudioCtx.resume().catch(()=>{});
+    }
     setElapsed(0); setCounting(true);
     clearInterval(countRef.current);
     countRef.current = setInterval(()=>setElapsed(e=>e+1), 1000);
@@ -305,7 +308,7 @@ function FitnessApp() {
   const [error, setError] = useState("");
   const [workout, setWorkout] = useState(null);
   const [expandedEx, setExpandedEx] = useState({});
-  const [timer, setTimer] = useState(null); // {total, endsAt, blockType, ts}
+  const [timer, setTimer] = useState(null);
   const timerRef = useRef(null);
   const [lastWeights, setLastWeights] = useState({});
   const [lastReps, setLastReps] = useState({});
@@ -319,66 +322,38 @@ function FitnessApp() {
     const h=storageGet("history"); if(h)setHistory(h);
   },[]);
 
-  // WakeLock helpers — stored on window so SetRow can access them
-  const initAudio = useCallback(()=>{
-    const AC = window.AudioContext||window.webkitAudioContext;
-    if (!AC) return;
-    if (!window._liftAudioCtx) window._liftAudioCtx = new AC();
-    const ctx = window._liftAudioCtx;
-    if (ctx.state==="suspended") ctx.resume().catch(()=>{});
-    try {
-      const b=ctx.createBuffer(1,1,22050);
-      const s=ctx.createBufferSource();
-      s.buffer=b; s.connect(ctx.destination); s.start(0);
-    } catch{}
-  },[]);
-
-  // Re-request WakeLock on visibility
+  // WakeLock: start AudioContext on first user interaction, then keep alive with silent beats
   useEffect(()=>{
     if (screen!=="workout") return;
-    let wl = null;
-    const requestWL = async () => {
-      try {
-        if (navigator.wakeLock) { wl = await navigator.wakeLock.request("screen"); }
-      } catch {}
+    const AC = window.AudioContext||window.webkitAudioContext;
+    if (!AC) return;
+    // Create context lazily — will be resumed on first user tap (startCount in SetRow)
+    if (!window._liftAudioCtx) window._liftAudioCtx = new AC();
+    const ctx = window._liftAudioCtx;
+    const beat = () => {
+      if (ctx.state==="suspended") return; // don't play until user has interacted
+      try { const b=ctx.createBuffer(1,1,22050);const s=ctx.createBufferSource();s.buffer=b;s.connect(ctx.destination);s.start(0); } catch{}
     };
-    const onVisible = () => { if (document.visibilityState==="visible") requestWL(); };
-    requestWL();
-    document.addEventListener("visibilitychange", onVisible);
-
-    // Audio heartbeat every 10s
-    initAudio();
-    const iv = setInterval(initAudio, 10000);
-
-    // Re-init audio on touch
-    const onTouch = () => initAudio();
-    document.addEventListener("touchstart", onTouch, {passive:true});
-
+    beat();
+    const iv = setInterval(beat, 20000);
+    // Modern WakeLock API (Android Chrome)
+    let wl = null;
+    if (navigator.wakeLock) navigator.wakeLock.request("screen").then(w=>{wl=w;}).catch(()=>{});
     return ()=>{
       clearInterval(iv);
-      document.removeEventListener("visibilitychange", onVisible);
-      document.removeEventListener("touchstart", onTouch);
       if(wl) wl.release().catch(()=>{});
     };
-  },[screen, initAudio]);
+  },[screen]);
 
-  // Timestamp-based timer - survives app backgrounding
-  const [timerRemaining, setTimerRemaining] = useState(null);
+  // Pause timer tick
   useEffect(()=>{
     clearInterval(timerRef.current);
-    if(!timer){setTimerRemaining(null);return;}
-    const tick=()=>{
-      const rem=Math.max(0,Math.round((timer.endsAt-Date.now())/1000));
-      setTimerRemaining(rem);
-      if(rem<=0){clearInterval(timerRef.current);setTimer(null);setTimerRemaining(null);}
-    };
-    tick();
-    timerRef.current=setInterval(tick,500);
-    // Re-sync on foreground
-    const onVisible=()=>{ if(document.visibilityState==="visible") tick(); };
-    document.addEventListener("visibilitychange",onVisible);
-    return()=>{ clearInterval(timerRef.current); document.removeEventListener("visibilitychange",onVisible); };
-  },[timer]);
+    if(!timer)return;
+    timerRef.current=setInterval(()=>{
+      setTimer(t=>{if(!t||t.remaining<=1){clearInterval(timerRef.current);return null;}return{...t,remaining:t.remaining-1};});
+    },1000);
+    return()=>clearInterval(timerRef.current);
+  },[timer?.total,timer?.ts]);
 
   const countRemainingAfter = useCallback((w,bi,ei,si)=>{
     let r=0;
@@ -443,7 +418,7 @@ function FitnessApp() {
         if(s.kg){setLastWeights(lw=>{const u={...lw,[exName]:s.kg};storageSet("lastWeights",u);return u;});}
         if(s.reps){setLastReps(lr=>{const u={...lr,[exName]:s.reps};storageSet("lastReps",u);return u;});}
         const rem=countRemainingAfter(w,bi,ei,si);
-        if(rem>0){const p=PAUSE_SECONDS[blockType]||90;setTimer({total:p,endsAt:Date.now()+p*1000,blockType,ts:Date.now()});}
+        if(rem>0)setTimer({total:PAUSE_SECONDS[blockType]||90,remaining:PAUSE_SECONDS[blockType]||90,blockType,ts:Date.now()});
       } else {setTimer(null);}
       return w;
     });
@@ -638,17 +613,17 @@ function FitnessApp() {
           </div>
         )}
 
-        {timer&&timerRemaining!==null&&(
+        {timer&&(
           <div className="timer-bar-wrap">
             <div className="timer-info">
               <span className="timer-label">⏸ Pause</span>
               <div style={{display:"flex",alignItems:"center",gap:12}}>
-                <span className="timer-count">{fmt(timerRemaining)}</span>
-                <button className="timer-skip" onClick={()=>{setTimer(null);setTimerRemaining(null);}}>überspringen ✕</button>
+                <span className="timer-count">{fmt(timer.remaining)}</span>
+                <button className="timer-skip" onClick={()=>setTimer(null)}>überspringen ✕</button>
               </div>
             </div>
             <div className="timer-track">
-              <div className="timer-fill" style={{width:`${(timerRemaining/timer.total)*100}%`}}/>
+              <div className="timer-fill" style={{width:`${(timer.remaining/timer.total)*100}%`}}/>
             </div>
           </div>
         )}
